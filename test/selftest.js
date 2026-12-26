@@ -1,10 +1,30 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { ComponentType, MessageFlags } from 'discord.js';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { ActivityType, ComponentType, MessageFlags } from 'discord.js';
 import { resolve } from '../src/commands/registry.js';
 import { parseTime } from '../src/ui/helpers.js';
 import { registerAll } from '../src/commands/index.js';
-import { config } from '../src/config.js';
+import {
+  DEFAULT_BUTTONS,
+  applyEditableConfig,
+  config,
+  getEnvConfig,
+  normalizeHexColor,
+} from '../src/config.js';
+import {
+  getEditableConfig,
+  loadRuntimeConfig,
+  resetRuntimeConfig,
+  runtimeConfigLocation,
+  saveRuntimeConfig,
+  validateConfigPatch,
+} from '../src/runtimeConfig.js';
+import { startDashboardServer } from '../src/dashboardServer.js';
+import { applyPresence } from '../src/events/ready.js';
 import {
   handlePlayerEmpty,
   initSession,
@@ -15,7 +35,7 @@ import {
 import { activePlayer, clientFor, routeCommand } from '../src/rotation.js';
 import { attachMessageHandler } from '../src/events/messageCreate.js';
 import { playerPayload } from '../src/ui/playerView.js';
-import { helpPayload } from '../src/ui/helpView.js';
+import { helpPayload, helpDetailPayload } from '../src/ui/helpView.js';
 import { queuePayload } from '../src/ui/queueView.js';
 
 const registry = registerAll();
@@ -423,5 +443,437 @@ assert.ok(
   helpParts.some((c) => c.type === ComponentType.Section && c.accessory?.type === ComponentType.Thumbnail),
   'thumbnail avatar harus ada'
 );
+
+// ---- Dashboard runtime config & HTTP API ----
+applyEditableConfig(getEnvConfig());
+const envBase = getEnvConfig();
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tera-dashboard-test-'));
+const prevDashboardEnv = {
+  DASHBOARD_CONFIG_PATH: process.env.DASHBOARD_CONFIG_PATH,
+  DASHBOARD_API_KEY: process.env.DASHBOARD_API_KEY,
+  DASHBOARD_PORT: process.env.DASHBOARD_PORT,
+  DASHBOARD_HOST: process.env.DASHBOARD_HOST,
+};
+process.env.DASHBOARD_CONFIG_PATH = path.join(tmpDir, 'dashboard-config.json');
+
+function getFreePort() {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const probe = net.createServer();
+    probe.once('error', rejectPromise);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolvePromise(port));
+    });
+  });
+}
+
+try {
+  const configFile = runtimeConfigLocation();
+  assert.equal(configFile, path.join(tmpDir, 'dashboard-config.json'));
+  assert.equal(fs.existsSync(configFile), false);
+  assert.equal(loadRuntimeConfig().loaded, false);
+  assert.equal(normalizeHexColor('#E4ADDB'), 'e4addb');
+
+  // Validasi ketat payload dashboard.
+  for (const [payload, expected] of [
+    [{ prefix: '' }, /Prefix/],
+    [{ prefix: 'abcdef' }, /Prefix/],
+    [{ prefix: 'a b' }, /Prefix/],
+    [{ name: '   ' }, /Nama bot/],
+    [{ description: '' }, /Deskripsi bot/],
+    [{ activity: '' }, /Activity bot/],
+    [{ header: 'javascript:alert(1)' }, /URL header/],
+    [{ avatar: 'ftp://example.com/a.png' }, /URL avatar/],
+    [{ accentColor: '#12345' }, /Warna aksen/],
+    [{ website: 'https://example.com' }, /Tombol Website/],
+    [{ website: { label: '', url: '' } }, /Label Tombol Website/],
+    [{ support: { label: 'Support', url: 'bukan-url' } }, /URL Tombol Support/],
+    [{ buttons: { unknown: 'x' } }, /tidak dikenal/],
+    [{ buttons: { pause: 123 } }, /Label tombol pause/],
+    [{ buttons: { pause: 'x'.repeat(81) } }, /Label tombol pause/],
+    [{ autoplay: 'true' }, /Autoplay/],
+    [{ defaultVolume: 201 }, /Volume default/],
+    [{ defaultVolume: 50.5 }, /Volume default/],
+    [{ playerUpdateMs: 1999 }, /Interval update panel/],
+    [{ playerUpdateMs: 60001 }, /Interval update panel/],
+  ]) {
+    const result = validateConfigPatch(payload, envBase);
+    assert.equal(result.ok, false, `payload harus ditolak: ${JSON.stringify(payload)}`);
+    assert.ok(
+      result.errors.some((message) => expected.test(message)),
+      `error ${expected} tidak ditemukan pada: ${JSON.stringify(result.errors)}`
+    );
+  }
+  assert.equal(validateConfigPatch(null, envBase).ok, false);
+  assert.equal(validateConfigPatch([], envBase).ok, false);
+
+  // Patch parsial mempertahankan field lain.
+  const partialPatch = validateConfigPatch({ defaultVolume: 75 }, envBase);
+  assert.equal(partialPatch.ok, true);
+  assert.equal(partialPatch.value.defaultVolume, 75);
+  assert.equal(partialPatch.value.name, envBase.name);
+  assert.equal(partialPatch.value.prefix, envBase.prefix);
+
+  // Simpan override dan pastikan objek config hidup ikut berubah in-place.
+  const fullButtons = { ...envBase.buttons, pause: 'Jeda', stop: 'Hentikan' };
+  const saved = saveRuntimeConfig({
+    prefix: '!',
+    name: 'Tera Runtime',
+    description: 'Deskripsi runtime',
+    activity: '!help | Runtime',
+    header: 'https://example.com/banner.png',
+    avatar: 'https://example.com/avatar.png',
+    accentColor: '#12AB34',
+    website: { label: 'Situs', url: 'https://example.com' },
+    support: { label: 'Bantuan', url: 'https://example.com/help' },
+    buttons: fullButtons,
+    autoplay: false,
+    defaultVolume: 80,
+    playerUpdateMs: 3000,
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(fs.existsSync(configFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(configFile, 'utf8')).prefix, '!');
+  assert.equal(config.prefix, '!');
+  assert.equal(config.name, 'Tera Runtime');
+  assert.equal(config.description, 'Deskripsi runtime');
+  assert.equal(config.activity, '!help | Runtime');
+  assert.equal(config.header, 'https://example.com/banner.png');
+  assert.equal(config.avatar, 'https://example.com/avatar.png');
+  assert.equal(config.accentColor, '12ab34');
+  assert.equal(config.color, 0x12ab34);
+  assert.deepEqual(config.links, [
+    { label: 'Situs', url: 'https://example.com' },
+    { label: 'Bantuan', url: 'https://example.com/help' },
+  ]);
+  assert.equal(config.buttons.pause, 'Jeda');
+  assert.equal(config.buttons.stop, 'Hentikan');
+  assert.equal(config.buttons.queue, envBase.buttons.queue);
+  assert.equal(config.autoplay, false);
+  assert.equal(config.defaultVolume, 80);
+  assert.equal(config.playerUpdateMs, 3000);
+  assert.deepEqual(getEditableConfig(), saved.config);
+
+  // Teks help detail mengikuti prefix dinamis.
+  const prefixedHelp = helpDetailPayload({
+    client: { user: { displayAvatarURL: () => 'https://cdn.example/a.png' } },
+    command: resolve('play'),
+    prefix: config.prefix,
+  });
+  const prefixedUsage = JSON.parse(JSON.stringify(prefixedHelp)).components[0].components
+    .map((component) => component.content ?? '')
+    .join('\n');
+  assert.ok(prefixedUsage.includes('**Usage** `!play \\<judul/url\\>`'));
+  assert.ok(!prefixedUsage.includes('+play'));
+
+  // Load ulang dari file setelah config hidup dikembalikan ke default .env.
+  applyEditableConfig(getEnvConfig());
+  assert.equal(config.prefix, envBase.prefix);
+  const loaded = loadRuntimeConfig();
+  assert.equal(loaded.loaded, true);
+  assert.equal(config.prefix, '!');
+  assert.equal(config.color, 0x12ab34);
+
+  // File rusak / tidak valid tidak boleh mengubah config yang sedang berjalan.
+  fs.writeFileSync(configFile, '{not-json', 'utf8');
+  assert.equal(loadRuntimeConfig().loaded, false);
+  assert.equal(config.prefix, '!');
+  fs.writeFileSync(configFile, JSON.stringify({ prefix: 'dua kata' }), 'utf8');
+  assert.equal(loadRuntimeConfig().loaded, false);
+  assert.equal(config.prefix, '!');
+
+  // Reset menghapus override dan kembali ke .env.
+  const reset = resetRuntimeConfig();
+  assert.equal(reset.ok, true);
+  assert.equal(fs.existsSync(configFile), false);
+  assert.equal(config.prefix, envBase.prefix);
+  assert.equal(config.name, envBase.name);
+  assert.equal(config.accentColor, envBase.accentColor);
+  assert.equal(config.color, Number.parseInt(envBase.accentColor, 16));
+  assert.deepEqual(config.buttons, envBase.buttons);
+  const envLinks = [envBase.website, envBase.support]
+    .filter((link) => link.url)
+    .map((link) => ({ label: link.label, url: link.url }));
+  assert.deepEqual(config.links, envLinks);
+
+  // applyPresence memakai activity terbaru dari config.
+  const presenceCalls = [];
+  applyEditableConfig({ ...getEnvConfig(), activity: 'Tes Presence' });
+  applyPresence({ user: { setPresence: (payload) => presenceCalls.push(payload) } });
+  assert.deepEqual(presenceCalls, [
+    { activities: [{ name: 'Tes Presence', type: ActivityType.Listening }] },
+  ]);
+  applyPresence({ user: null });
+  applyPresence(null);
+  applyEditableConfig(getEnvConfig());
+
+  // ---------- HTTP API ----------
+  const apiKey = 'test-dashboard-secret-key-1234567890';
+  const port = await getFreePort();
+  process.env.DASHBOARD_API_KEY = apiKey;
+  process.env.DASHBOARD_PORT = String(port);
+  process.env.DASHBOARD_HOST = '127.0.0.1';
+
+  function makeApiClient(index, { ready, guildIds, players = [], nodeState = 1 }) {
+    const presence = [];
+    return {
+      token: `bot-token-secret-${index}`,
+      __token: `bot-token-secret-${index}`,
+      user: {
+        id: `100000000000000000${index}`,
+        tag: `tera${index}#000${index}`,
+        username: `tera${index}`,
+        displayAvatarURL: () => `https://cdn.discordapp.com/avatars/${index}.png`,
+        setPresence: (payload) => presence.push(payload),
+      },
+      __presence: presence,
+      isReady: () => ready,
+      uptime: 123456,
+      ws: { ping: 40 + index },
+      guilds: { cache: new Map(guildIds.map((id) => [id, { id }])) },
+      kazagumo: {
+        players: new Map(players.map((player) => [player.guildId, player])),
+        shoukaku: { nodes: new Map([['node-test', { state: nodeState }]]) },
+      },
+    };
+  }
+
+  const apiClients = [
+    makeApiClient(1, {
+      ready: true,
+      guildIds: ['g1', 'g2'],
+      players: [{ guildId: 'g1', queue: { current: { title: 'Lagu A' } } }],
+    }),
+    makeApiClient(2, {
+      ready: true,
+      guildIds: ['g1'],
+      players: [{ guildId: 'g1', queue: { current: { title: 'Lagu B' } } }],
+    }),
+    makeApiClient(3, { ready: false, guildIds: ['g3'] }),
+  ];
+
+  const server = startDashboardServer({ clients: apiClients, registry });
+  assert.ok(server, 'API server harus aktif saat DASHBOARD_API_KEY diisi');
+  await new Promise((resolvePromise, rejectPromise) => {
+    if (server.listening) return resolvePromise();
+    server.once('error', rejectPromise);
+    server.once('listening', resolvePromise);
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  const auth = { Authorization: `Bearer ${apiKey}` };
+  const jsonHeaders = { ...auth, 'Content-Type': 'application/json' };
+
+  async function fetchJson(url, options = {}) {
+    // Cegah fetch baseline mengikuti redirect.
+    const res = await fetch(url, { redirect: 'manual', ...options });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data, text, headers: res.headers };
+  }
+
+  try {
+    // Auth & endpoint publik.
+    const health = await fetchJson(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal(health.data.ok, true);
+
+    const rootRes = await fetchJson(`${base}/`);
+    assert.equal(rootRes.status, 200);
+
+    const noAuth = await fetchJson(`${base}/api/status`);
+    assert.equal(noAuth.status, 401);
+    const badAuth = await fetchJson(`${base}/api/status`, {
+      headers: { Authorization: 'Bearer key-salah' },
+    });
+    assert.equal(badAuth.status, 401);
+    const noAuthConfig = await fetchJson(`${base}/api/config`);
+    assert.equal(noAuthConfig.status, 401);
+
+    const statusRes = await fetchJson(`${base}/api/status`, { headers: auth });
+    assert.equal(statusRes.status, 200);
+    const status = statusRes.data;
+    assert.equal(status.ok, true);
+    assert.equal(status.prefix, config.prefix);
+    assert.equal(status.botName, config.name);
+    assert.equal(status.commandCount, registry.all().length);
+    assert.equal(status.bots.length, 3);
+    assert.equal(status.bots[0].id, apiClients[0].user.id);
+    assert.equal(status.bots[0].ready, true);
+    assert.equal(status.bots[2].ready, false);
+    assert.equal(status.bots[0].guilds, 2);
+    assert.equal(status.bots[0].players, 1);
+    assert.equal(status.bots[0].ping, 41);
+    assert.deepEqual(status.bots[0].nowPlaying, ['Lagu A']);
+    assert.match(status.bots[0].avatar, /^https:\/\//);
+    assert.deepEqual(status.totals, {
+      bots: 3,
+      ready: 2,
+      guilds: 3,
+      sessions: 2,
+      playing: 2,
+    });
+    assert.deepEqual(status.lavalink.nodes, [{ name: 'node-test', connected: true }]);
+    assert.equal(status.lavalink.connected, 1);
+    assert.equal(status.meta.persisted, false);
+    // Jangan pernah membocorkan rahasia ke dashboard.
+    assert.ok(!statusRes.text.includes(apiKey));
+    assert.ok(!statusRes.text.includes('bot-token-secret'));
+    assert.ok(!statusRes.text.includes('youshallnotpass'));
+
+    const cfgRes = await fetchJson(`${base}/api/config`, { headers: auth });
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.data.config.prefix, config.prefix);
+    assert.deepEqual(
+      Object.keys(cfgRes.data.config.buttons),
+      Object.keys(DEFAULT_BUTTONS)
+    );
+
+    // PUT config: tersimpan ke file, diterapkan live, presence diperbarui.
+    const putRes = await fetchJson(`${base}/api/config`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        prefix: '?',
+        name: 'Tera API',
+        description: 'Bot tes dashboard',
+        activity: '?help | Test',
+        header: 'https://example.com/banner.png',
+        avatar: 'https://example.com/avatar.png',
+        accentColor: '#ABCDEF',
+        website: { label: 'Situs', url: 'https://example.com' },
+        support: { label: 'Support', url: '' },
+        buttons: { ...envBase.buttons, pause: 'Pause!', stop: 'Stop!' },
+        autoplay: false,
+        defaultVolume: 55,
+        playerUpdateMs: 4000,
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.data.ok, true);
+    assert.equal(putRes.data.meta.persisted, true);
+    assert.equal(putRes.data.config.prefix, '?');
+    assert.equal(putRes.data.config.accentColor, 'abcdef');
+    assert.equal(putRes.data.config.website.url, 'https://example.com');
+    assert.equal(putRes.data.config.support.url, '');
+    assert.equal(putRes.data.config.buttons.pause, 'Pause!');
+    assert.equal(putRes.data.config.autoplay, false);
+    assert.equal(putRes.data.config.defaultVolume, 55);
+    assert.equal(putRes.data.config.playerUpdateMs, 4000);
+    assert.equal(config.prefix, '?');
+    assert.equal(config.color, 0xabcdef);
+    assert.equal(config.header, 'https://example.com/banner.png');
+    assert.deepEqual(config.links, [{ label: 'Situs', url: 'https://example.com' }]);
+    assert.equal(config.autoplay, false);
+    for (const client of apiClients) {
+      assert.equal(client.__presence.length, 1);
+      assert.deepEqual(client.__presence[0], {
+        activities: [{ name: '?help | Test', type: ActivityType.Listening }],
+      });
+    }
+    const statusAfter = await fetchJson(`${base}/api/status`, { headers: auth });
+    assert.equal(statusAfter.data.prefix, '?');
+    assert.equal(statusAfter.data.botName, 'Tera API');
+    assert.equal(statusAfter.data.meta.persisted, true);
+
+    // POST config = patch parsial; field lain dipertahankan.
+    const postRes = await fetchJson(`${base}/api/config`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ defaultVolume: 120 }),
+    });
+    assert.equal(postRes.status, 200);
+    assert.equal(postRes.data.config.defaultVolume, 120);
+    assert.equal(postRes.data.config.prefix, '?');
+    assert.equal(postRes.data.config.name, 'Tera API');
+    assert.equal(postRes.data.config.buttons.pause, 'Pause!');
+    assert.equal(config.defaultVolume, 120);
+
+    // Payload invalid ditolak tanpa mengubah config/file/presence.
+    for (const [payload, expected] of [
+      [{ prefix: 'a b' }, /Prefix/],
+      [{ accentColor: 'xyz' }, /Warna aksen/],
+      [{ website: { label: 'Situs', url: 'ftp://example.com' } }, /URL Tombol Website/],
+      [{ defaultVolume: 300 }, /Volume default/],
+      [{ playerUpdateMs: 1000 }, /Interval update panel/],
+      [{ buttons: { pause: '' } }, /Label tombol pause/],
+      [{ autoplay: 'nope' }, /Autoplay/],
+    ]) {
+      const res = await fetchJson(`${base}/api/config`, {
+        method: 'PUT',
+        headers: jsonHeaders,
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res.status, 400, `payload invalid harus 400: ${JSON.stringify(payload)}`);
+      assert.equal(res.data.ok, false);
+      assert.ok(res.data.errors.some((message) => expected.test(message)));
+    }
+    assert.equal(config.prefix, '?');
+    assert.equal(config.defaultVolume, 120);
+    for (const client of apiClients) assert.equal(client.__presence.length, 2);
+
+    const badJson = await fetchJson(`${base}/api/config`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: '{bad-json',
+    });
+    assert.equal(badJson.status, 400);
+    assert.match(badJson.data.error, /bukan JSON valid/);
+
+    const bigBody = JSON.stringify({ prefix: '?', padding: 'x'.repeat(70 * 1024) });
+    const tooBig = await fetchJson(`${base}/api/config`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: bigBody,
+    });
+    assert.equal(tooBig.status, 413);
+    assert.match(tooBig.data.error, /terlalu besar/);
+
+    const wrongMethod = await fetchJson(`${base}/api/status`, {
+      method: 'PUT',
+      headers: jsonHeaders,
+      body: '{}',
+    });
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.get('allow'), 'GET');
+
+    const unknown = await fetchJson(`${base}/api/tidak-ada`, { headers: auth });
+    assert.equal(unknown.status, 404);
+
+    // DELETE config = kembali ke .env.
+    const delRes = await fetchJson(`${base}/api/config`, { method: 'DELETE', headers: auth });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.data.config.prefix, envBase.prefix);
+    assert.equal(delRes.data.config.autoplay, envBase.autoplay);
+    assert.equal(delRes.data.config.defaultVolume, envBase.defaultVolume);
+    assert.equal(delRes.data.config.playerUpdateMs, envBase.playerUpdateMs);
+    assert.equal(delRes.data.meta.persisted, false);
+    assert.equal(fs.existsSync(configFile), false);
+    for (const client of apiClients) {
+      assert.equal(client.__presence.length, 3);
+      assert.deepEqual(client.__presence[2], {
+        activities: [{ name: envBase.activity, type: ActivityType.Listening }],
+      });
+    }
+  } finally {
+    await new Promise((resolvePromise) => {
+      server.close(resolvePromise);
+      server.closeAllConnections?.();
+    });
+  }
+} finally {
+  for (const [key, value] of Object.entries(prevDashboardEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  applyEditableConfig(getEnvConfig());
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
 
 console.log('SELFTEST OK');

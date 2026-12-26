@@ -1,9 +1,7 @@
 import { registerAll } from './commands/index.js';
 import { attachEvents } from './events/index.js';
 
-export async function bootstrap(clients, prefix) {
-  const registry = registerAll();
-
+export async function bootstrap(clients, prefix, registry = registerAll()) {
   for (const client of clients) {
     attachEvents(client, clients, prefix, registry);
   }
@@ -15,6 +13,8 @@ export async function bootstrap(clients, prefix) {
       })
     )
   );
+
+  return registry;
 }
 
 export { registerAll };

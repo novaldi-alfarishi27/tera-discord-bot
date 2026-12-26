@@ -133,7 +133,9 @@ export function buildHelpDetailContainer({ client, command, prefix }) {
   const aliases = command.aliases?.length
     ? command.aliases.map((a) => `\`${prefix}${a}\``).join(', ')
     : '-';
-  const usage = command.usage || `${prefix}${command.name}`;
+  const rawUsage = command.usage || `${prefix}${command.name}`;
+  // Usage di command ditulis dengan prefix default '+'; sesuaikan dengan prefix aktif.
+  const usage = rawUsage.startsWith('+') ? `${prefix}${rawUsage.slice(1)}` : rawUsage;
 
   const container = new ContainerBuilder().setAccentColor(config.color);
 
@@ -149,7 +151,7 @@ export function buildHelpDetailContainer({ client, command, prefix }) {
         `## ${esc(prefix)}${esc(command.name)}`,
         command.description,
         '',
-        `**Usage** \`${usage}\``,
+        `**Usage** \`${esc(usage)}\``,
         `**Aliases** ${aliases}`,
         `**Category** ${categoryLabel(command.category || 'lain')}`,
       ].join('\n')

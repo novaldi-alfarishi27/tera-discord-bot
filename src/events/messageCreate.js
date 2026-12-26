@@ -41,9 +41,10 @@ function routeNotice(reason, voiceId) {
 export function attachMessageHandler(client, clients, prefix, registry) {
   client.on('messageCreate', async (message) => {
     if (!message.content || message.author.bot || !message.guild) return;
-    if (!message.content.startsWith(prefix)) return;
+    const currentPrefix = typeof prefix === 'function' ? prefix() : prefix;
+    if (!currentPrefix || !message.content.startsWith(currentPrefix)) return;
 
-    const [raw, ...args] = message.content.slice(prefix.length).trim().split(/\s+/);
+    const [raw, ...args] = message.content.slice(currentPrefix.length).trim().split(/\s+/);
     const cmd = registry.resolve(raw);
     if (!cmd) return;
 
