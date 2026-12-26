@@ -9,16 +9,19 @@ export function voiceTarget(message) {
 }
 
 export function sameChannel(message, player) {
-  const vc = message.member?.voice?.channel;
-  if (!vc) return false;
-  return player && player.voiceId === vc.id;
+  const voiceId =
+    message.member?.voice?.channelId ??
+    message.member?.voice?.channel?.id ??
+    message.guild?.voiceStates?.cache?.get?.(message.author?.id)?.channelId ??
+    null;
+  return Boolean(voiceId && player && player.voiceId === voiceId);
 }
 
 export async function requirePlayer(message, client) {
   const guildId = message.guild.id;
   const player = client.kazagumo.players.get(guildId);
   if (!player) {
-    await message.reply('Tidak ada player aktif di server ini.');
+    await message.reply('Tidak ada player aktif di voice channel ini.');
     return null;
   }
   if (!sameChannel(message, player)) {

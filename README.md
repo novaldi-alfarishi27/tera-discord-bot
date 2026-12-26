@@ -1,11 +1,18 @@
 # Music Bot (Jockie-style, multi-client + Components V2)
 
-Satu backend Node.js menjalankan **N Discord bot ID** (default 3) di atas **satu node Lavalink v4**. Tiap bot punya `Client` + `Kazagumo` sendiri. Guild dilayani bot yang sudah ada di guild tersebut, dan sesi voice tetap dipegang bot yang sama sampai dihentikan.
+Satu backend Node.js menjalankan **N Discord bot ID** (default 3) di atas **satu node Lavalink v4**. Tiap bot punya `Client` + `Kazagumo` sendiri. **Satu guild bisa punya hingga N sesi musik bersamaan**: tiap voice channel dilayani bot yang berbeda, dan bot dipilih otomatis dari yang masih free. Sesi voice tetap dipegang bot yang sama sampai dihentikan.
+
+Contoh: di 1 server ada 3 voice channel.
+- User di **Voice 1** ketik `+play` → dilayani **tera 1**
+- User di **Voice 2** ketik `+play` → dilayani **tera 2** (karena tera 1 sedang di Voice 1)
+- User di **Voice 3** ketik `+play` → dilayani **tera 3**
+- User di Voice 2 ketik `+skip` → otomatis diarahkan ke **tera 2**
 
 Prefix: `+` (message command) + tombol interaktif. Tidak ada slash command.
 
 ## Fitur baru
 
+- **Multi-sesi per guild**: routing berbasis voice channel (`routeCommand`). Bot yang sudah ada di voice channel user dipakai untuk command di channel itu; kalau belum ada, bot yang masih free otomatis dipilih untuk join. Kalau semua bot sedang dipakai di channel lain, bot membalas bahwa semua bot sibuk (tidak mencuri/mengganggu sesi lain).
 - **Autoplay** aktif secara default. Saat antrian habis, bot mencari lagu terkait dari YouTube/Lavalink; kalau pencarian gagal, bot memutar ulang riwayat lagu. Pemutaran berhenti hanya saat `+stop`, `+leave`, atau tombol **Stop**.
 - **24/7 voice**: bot tidak keluar dari voice channel saat channel kosong. Tidak ada idle disconnect. Bot tetap di voice sampai dihentikan manual.
 - **Menu `+help`** memakai Components V2: banner header, deskripsi, statistik, thumbnail avatar, select kategori, dan tombol Website/Support di bagian paling bawah.
@@ -20,12 +27,12 @@ src/
   config.js         parsing .env (validasi URL, JSON tombol, warna, volume)
   client.js         buildClient(token): discord.js Client + Kazagumo
   bootstrap.js      pasang event per client, login semua token
-  rotation.js       pickBot / clientFor (guild-scoped, least-loaded)
+  rotation.js       routeCommand per voice channel (owner / free / all-busy), clientFor
   playback.js       autoplay, riwayat lagu, pencarian terkait, stopPlayer
   commands/         registry + satu file per command + autoplay.js
   events/
     ready.js        log ready + set activity
-    messageCreate.js  routing prefix + owner-bot gating
+    messageCreate.js  routing prefix + pemilihan satu bot per command sesuai voice channel
     interactionCreate.js  tombol player, queue, select kategori help
     kazagumo.js     playerStart, playerEmpty (autoplay), error/stuck/closed
     index.js        pemasangan event (tanpa voiceStateUpdate)
@@ -41,7 +48,14 @@ test/
   selftest.js       assert command, autoplay, rotation, dan struktur UI V2
 ```
 
-- **Rotation (hybrid)**: `clientFor()` memilih bot yang punya player aktif di guild itu; kalau belum ada, bot di guild dengan player paling sedikit. `pickBot()` fallback ke bot ready dengan guild paling sedikit. Invite ketiga bot ke guild supaya semua bisa melayani.
+- **Rotation per voice channel**: `routeCommand()` adalah inti routing multi-bot:
+  - `play`/`join` di voice channel yang sudah punya bot → bot itu yang dipakai.
+  - `play`/`join` di voice channel baru → pilih bot di guild yang belum memegang player (paling sedikit beban player).
+  - `pause`/`skip`/`queue`/`volume`/`loop`/`seek`/`shuffle`/`previous`/`nowplaying` → hanya bot yang ada di voice channel user.
+  - `stop`/`leave`/`autoplay` → owner voice channel user; kalau user sudah keluar voice, pakai satu-satunya sesi aktif atau sesi yang panel/channel teksnya cocok.
+  - `help` → hanya satu bot yang menjawab (tidak 3x).
+  - Semua bot terpakai di channel lain → balasan "Semua bot sedang dipakai..." tanpa mengganggu sesi yang berjalan.
+- **Batas sesi**: 1 bot hanya bisa berada di 1 voice channel per guild (batasan Discord/Kazagumo), jadi 3 bot = maksimal 3 sesi musik bersamaan di 1 server. Ketiga bot harus di-invite ke guild yang sama.
 - **Shared Lavalink**: node default sudah diarahkan ke `freelavalinkvinster.in:9018`. Tambah node lain dengan menambah entri di array `nodes` pada `client.js`.
 
 ## Requirements
@@ -124,7 +138,7 @@ Perilaku tombol:
 
 ## Events
 
-- `messageCreate` → prefix routing, owner-bot gating.
+- `messageCreate` → prefix routing; hanya satu bot yang diproses per command, dipilih sesuai voice channel user dan bot yang free.
 - `interactionCreate` → tombol player/queue dan select kategori help (tidak di-gate owner karena interaction hanya dikirim ke bot pemilik pesan).
 - `kazagumo` → `playerStart` mencatat riwayat + update panel; `playerEmpty` menjalankan autoplay; `playerStuck` auto-skip; error lain di-log.
 - **Tidak ada** `voiceStateUpdate`/idle-leave. Bot tetap di voice sampai `+stop`, `+leave`, tombol Stop, atau proses dimatikan.
@@ -143,13 +157,16 @@ Cakupan test:
 - Autoplay off tidak memutar dan tidak destroy player
 - Fallback autoplay memutar ulang history saat search kosong
 - `stopPlayer` menandai sesi berhenti, clear queue, destroy
-- `clientFor` memilih bot yang punya player aktif
+- Routing multi-bot per voice channel: owner voice channel, pilih bot free untuk voice channel baru, `all-busy` saat semua terpakai, command sesi hanya ke owner, `help` hanya satu balasan, `stop` tanpa voice channel
+- `messageCreate` dengan 3 bot mock: `+play` di voice channel baru hanya dijalankan bot free (dialihkan dari bot yang sibuk), `+skip` di channel tanpa bot dibalas sekali, `+help` dibalas tepat satu bot
 - JSON Components V2: 3 baris tombol player, label default sesuai, queue ephemeral, help dengan header di atas, select kategori, thumbnail, dan tombol link di paling bawah
 
 ## Catatan
 
+- Multi-sesi per guild butuh **semua bot di-invite ke server yang sama** dan masing-masing punya izin Connect + Speak di voice channel yang dituju.
+- User yang berada di voice channel yang sama dengan sebuah bot akan memakai bot itu untuk `+play`; user di voice channel lain yang belum ada botnya akan dialihkan ke bot yang masih free.
 - Autoplay memakai pencarian YouTube via Lavalink. Kalau hasil pencarian tidak ada, riwayat lagu diputar ulang supaya tidak berhenti. Kualitas rekomendasi tergantung node Lavalink/source.
-- `+stop`, `+leave`, dan `+autoplay` tetap bisa dipakai walau kamu sudah keluar dari voice channel, jadi bot yang tertinggal sendirian tetap bisa dihentikan dari text channel.
+- `+stop`, `+leave`, dan `+autoplay` tetap bisa dipakai walau kamu sudah keluar dari voice channel. Kalau hanya ada satu sesi aktif di guild, command diarahkan ke sesi itu; kalau ada beberapa sesi dan kamu tidak di voice channel, command diarahkan ke sesi yang panel/channel teksnya sama dengan tempat command diketik.
 - Node shared publik bisa lag/down dan rate-limited. Untuk produksi, jalankan node Lavalink sendiri lalu ganti `LAVA_*`.
 - Username/avatar akun bot tetap diatur dari Discord Developer Portal; `BOT_NAME`, `AVATAR_URL`, dan `HEADER_URL` mengatur tampilan pesan/menu bot.
 - Setelah `+stop`, pemain dihapus. `+play` berikutnya membuat sesi baru (bisa ditangani bot yang sama atau bot lain yang lebih ringan).

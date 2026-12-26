@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { ComponentType, MessageFlags } from 'discord.js';
 import { resolve } from '../src/commands/registry.js';
 import { parseTime } from '../src/ui/helpers.js';
@@ -11,7 +12,8 @@ import {
   setAutoplay,
   stopPlayer,
 } from '../src/playback.js';
-import { clientFor } from '../src/rotation.js';
+import { activePlayer, clientFor, routeCommand } from '../src/rotation.js';
+import { attachMessageHandler } from '../src/events/messageCreate.js';
 import { playerPayload } from '../src/ui/playerView.js';
 import { helpPayload } from '../src/ui/helpView.js';
 import { queuePayload } from '../src/ui/queueView.js';
@@ -186,18 +188,181 @@ assert.equal(fallbackPlayer.data.get('stopped'), true);
 assert.equal(fallbackPlayer.destroyed, 1);
 assert.equal(fallbackPlayer.queue.size, 0);
 
-// ---- multi-bot owner selection prefers bot with active player ----
-const botA = {
-  isReady: () => true,
-  guilds: { cache: new Map([['g1', {}]]) },
-  kazagumo: { players: new Map() },
+// ---- multi-bot routing: 1 bot per voice channel, pilih bot free otomatis ----
+function makeBot(name) {
+  const bot = new EventEmitter();
+  bot.name = name;
+  bot.isReady = () => true;
+  bot.guilds = { cache: new Map([['g1', {}]]) };
+  bot.kazagumo = { players: new Map() };
+  return bot;
+}
+
+function makeSession(voiceId, { textId = 'c1', channelId = null, stopped = false } = {}) {
+  const player = {
+    guildId: 'g1',
+    voiceId,
+    textId,
+    data: new Map(),
+    queue: makeQueue(),
+  };
+  initSession(player);
+  if (stopped) player.data.set('stopped', true);
+  if (channelId) player.data.set('panel', { channelId, messageId: 'm1' });
+  return player;
+}
+
+const bots = [makeBot('tera1'), makeBot('tera2'), makeBot('tera3')];
+bots[0].kazagumo.players.set('g1', makeSession('vc1'));
+bots[1].kazagumo.players.set('g1', makeSession('vc2'));
+
+// +play/+join di voice channel yang sudah ada bot -> pakai bot itu.
+assert.equal(routeCommand(bots, 'g1', { routing: 'create', voiceId: 'vc1' }).client, bots[0]);
+assert.equal(routeCommand(bots, 'g1', { routing: 'create', voiceId: 'vc2' }).client, bots[1]);
+
+// +play di voice channel baru -> otomatis pakai bot yang masih free (tera3).
+const freeRoute = routeCommand(bots, 'g1', { routing: 'create', voiceId: 'vc3' });
+assert.equal(freeRoute.client, bots[2]);
+assert.equal(freeRoute.reason, 'free');
+
+// Semua bot terpakai di channel berbeda -> tidak mencuri sesi, beri pesan all-busy.
+bots[2].kazagumo.players.set('g1', makeSession('vc3'));
+const busyRoute = routeCommand(bots, 'g1', { routing: 'create', voiceId: 'vc4' });
+assert.equal(busyRoute.reason, 'all-busy');
+assert.ok(busyRoute.client, 'tetap pilih satu bot untuk mengirim pesan error');
+
+// Command sesi (pause/skip/queue/dll) hanya dilayani bot di voice channel user.
+assert.equal(routeCommand(bots, 'g1', { routing: 'session', voiceId: 'vc2' }).client, bots[1]);
+assert.equal(routeCommand(bots, 'g1', { routing: 'session', voiceId: 'vc9' }).reason, 'no-session');
+
+// +help hanya dijawab satu bot; kalau user di voice yang ada botnya, bot itu yang jawab.
+const helpRoute = routeCommand(bots, 'g1', { routing: 'any' });
+assert.ok(helpRoute.client);
+assert.equal(routeCommand(bots, 'g1', { routing: 'any', voiceId: 'vc2' }).client, bots[1]);
+
+// +stop ketika user sudah keluar voice: satu sesi -> sesi itu; banyak sesi -> cocokkan channel panel.
+const singleBot = [makeBot('a'), makeBot('b')];
+singleBot[0].kazagumo.players.set('g1', makeSession('vc1'));
+assert.equal(routeCommand(singleBot, 'g1', { routing: 'active' }).client, singleBot[0]);
+bots[0].kazagumo.players.get('g1').data.set('panel', { channelId: 'c-panel', messageId: 'm1' });
+assert.equal(
+  routeCommand(bots, 'g1', { routing: 'active', channelId: 'c-panel' }).client,
+  bots[0]
+);
+assert.equal(
+  routeCommand(bots, 'g1', { routing: 'active', channelId: 'c-lain' }).reason,
+  'ambiguous-session'
+);
+assert.equal(routeCommand(bots, 'g1', { routing: 'active', voiceId: 'vc9' }).reason, 'no-session');
+
+// Player yang sudah stopped tidak dianggap memegang sesi.
+bots[0].kazagumo.players.set('g1', makeSession('vc5', { stopped: true }));
+assert.equal(activePlayer(bots[0], 'g1'), null);
+assert.equal(routeCommand(bots, 'g1', { routing: 'create', voiceId: 'vc5' }).client, bots[0]);
+
+// clientFor kompatibel: pilih bot yang punya player aktif.
+const cfA = makeBot('cfA');
+const cfB = makeBot('cfB');
+cfB.kazagumo.players.set('g1', makeSession('vc1'));
+assert.equal(clientFor([cfA, cfB], 'g1'), cfB);
+assert.equal(clientFor([cfA, cfB], 'g1', 'vc1'), cfB);
+
+// ---- messageCreate: hanya satu bot yang merespon, dialihkan ke bot free ----
+const routedBots = [makeBot('r1'), makeBot('r2'), makeBot('r3')];
+routedBots[0].kazagumo.players.set('g1', makeSession('vc1'));
+const ran = [];
+const replies = [];
+const fakeRegistry = {
+  resolve(raw) {
+    if (raw === 'play') {
+      return {
+        name: 'play',
+        routing: 'create',
+        run: async ({ client, message }) => {
+          ran.push(client.name);
+          message.reply = async () => {};
+        },
+      };
+    }
+    if (raw === 'skip') {
+      return {
+        name: 'skip',
+        routing: 'session',
+        run: async ({ client }) => {
+          ran.push(`skip:${client.name}`);
+        },
+      };
+    }
+    return null;
+  },
 };
-const botB = {
-  isReady: () => true,
-  guilds: { cache: new Map([['g1', {}]]) },
-  kazagumo: { players: new Map([['g1', {}]]) },
+for (const c of routedBots) attachMessageHandler(c, routedBots, '+', fakeRegistry);
+
+function makeMessage(content, voiceId = null) {
+  return {
+    content,
+    author: { bot: false, id: 'u1' },
+    guild: { id: 'g1' },
+    member: voiceId ? { voice: { channelId: voiceId, channel: { id: voiceId } } } : {},
+    channel: { id: `text-${voiceId ?? 'none'}` },
+    reply: async (payload) => {
+      replies.push(typeof payload === 'string' ? payload : payload.content ?? 'panel');
+    },
+  };
+}
+
+async function dispatch(msg) {
+  for (const c of routedBots) c.emit('messageCreate', msg);
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+// r1 sibuk di vc1, user +play di vc2 -> hanya r2 (free) yang jalan.
+await dispatch(makeMessage('+play lagu', 'vc2'));
+assert.deepEqual(ran, ['r2']);
+assert.equal(replies.length, 0);
+
+// r2 sekarang memegang vc2; user +play di vc3 -> dialihkan ke r3.
+ran.length = 0;
+routedBots[1].kazagumo.players.set('g1', makeSession('vc2'));
+await dispatch(makeMessage('+play lagu lain', 'vc3'));
+assert.deepEqual(ran, ['r3']);
+
+// r3 memegang vc3; semua bot terpakai -> tepat satu balasan all-busy, tidak ada sesi baru.
+routedBots[2].kazagumo.players.set('g1', makeSession('vc3'));
+ran.length = 0;
+await dispatch(makeMessage('+play lagu lain', 'vc4'));
+assert.deepEqual(ran, []);
+assert.equal(replies.length, 1);
+assert.match(replies[0], /Semua bot sedang dipakai/);
+
+// +skip di voice channel tanpa bot -> satu balasan no-session, command tidak dijalankan.
+replies.length = 0;
+await dispatch(makeMessage('+skip', 'vc9'));
+assert.deepEqual(ran, []);
+assert.equal(replies.length, 1);
+assert.match(replies[0], /Tidak ada player aktif di voice channel kamu/);
+
+// +help tidak di-gate per voice -> tepat satu bot merespon (tidak 3x).
+const helpReplies = [];
+routedBots[0].kazagumo.players.clear();
+const helpRegistry = {
+  resolve: (raw) =>
+    raw === 'help'
+      ? {
+          name: 'help',
+          routing: 'any',
+          run: async ({ message }) => {
+            helpReplies.push(message);
+          },
+        }
+      : null,
 };
-assert.equal(clientFor([botA, botB], 'g1'), botB);
+const helpBots = [makeBot('h1'), makeBot('h2'), makeBot('h3')];
+for (const c of helpBots) attachMessageHandler(c, helpBots, '+', helpRegistry);
+const helpMessage = makeMessage('+help');
+for (const c of helpBots) c.emit('messageCreate', helpMessage);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(helpReplies.length, 1, 'help harus dijawab tepat satu bot');
 
 // ---- Components V2 player view ----
 const viewPlayer = makePlayer({
