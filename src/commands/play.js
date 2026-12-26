@@ -1,4 +1,5 @@
 import { define } from './registry.js';
+import { searchAudio } from '../lavalink.js';
 import { ensurePlayer } from '../ui/helpers.js';
 import { replyWithPanel } from '../ui/panel.js';
 import { bumpAutoplayToken } from '../playback.js';
@@ -17,7 +18,7 @@ define({
 
     let result;
     try {
-      result = await client.kazagumo.search(query, { requester: message.author });
+      result = await searchAudio(client, player, query, message.author);
     } catch (err) {
       return message.reply(`Gagal mencari: ${err.message}`);
     }

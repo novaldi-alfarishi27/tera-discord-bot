@@ -50,19 +50,14 @@ export async function updatePanel(client, player) {
 
 export function startPanelTicker(client) {
   if (client.__panelTimer) return;
+  const interval = config.playerUpdateMs;
+  if (!interval || interval <= 0) return;
 
-  const schedule = () => {
-    const interval = Math.max(2000, Number(config.playerUpdateMs) || 5000);
-    client.__panelTimer = setTimeout(async () => {
-      for (const player of client.kazagumo.players.values()) {
-        if (!player.data.get('panel')) continue;
-        updatePanel(client, player).catch(() => {});
-      }
-      // Dibaca ulang tiap siklus supaya perubahan PLAYER_UPDATE_MS dari dashboard langsung berlaku.
-      schedule();
-    }, interval);
-    client.__panelTimer.unref?.();
-  };
-
-  schedule();
+  client.__panelTimer = setInterval(() => {
+    for (const player of client.kazagumo.players.values()) {
+      if (!player.data.get('panel')) continue;
+      updatePanel(client, player).catch(() => {});
+    }
+  }, interval);
+  client.__panelTimer.unref?.();
 }

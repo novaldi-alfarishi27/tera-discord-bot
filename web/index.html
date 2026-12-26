@@ -6,7 +6,7 @@
     <title>Tera Dashboard</title>
     <meta
       name="description"
-      content="Dashboard untuk mengundang bot dan mengatur konfigurasi Tera Music Bot."
+      content="Pantau koneksi Discord dan Lavalink Tera Music."
     />
     <meta name="theme-color" content="#0b0d14" />
     <link
@@ -18,34 +18,13 @@
   <body>
     <div class="app-shell">
       <aside class="sidebar">
-        <a class="brand" href="#/" aria-label="Tera Dashboard">
+        <a class="brand" href="/" aria-label="Tera Dashboard">
           <span class="brand-logo" aria-hidden="true">T</span>
           <span class="brand-text">
             <strong>Tera</strong>
             <small>Music Dashboard</small>
           </span>
         </a>
-
-        <nav class="nav" aria-label="Navigasi utama">
-          <a class="nav-link" data-nav="overview" href="#/">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="7" height="9" rx="1.5" />
-              <rect x="14" y="3" width="7" height="5" rx="1.5" />
-              <rect x="14" y="12" width="7" height="9" rx="1.5" />
-              <rect x="3" y="16" width="7" height="5" rx="1.5" />
-            </svg>
-            <span>Dashboard</span>
-          </a>
-          <a class="nav-link" data-nav="settings" href="#/settings">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 7h10M18 7h2M4 17h2M10 17h10M4 12h4M12 12h8" />
-              <circle cx="16" cy="7" r="2" />
-              <circle cx="8" cy="17" r="2" />
-              <circle cx="10" cy="12" r="2" />
-            </svg>
-            <span>Konfigurasi</span>
-          </a>
-        </nav>
 
         <div class="sidebar-card" id="sidebar-status">
           <div class="sidebar-card-head">
@@ -64,8 +43,8 @@
       <div class="main-wrap">
         <header class="topbar">
           <div class="topbar-title">
-            <p class="eyebrow" id="page-eyebrow">OVERVIEW</p>
-            <h1 id="page-title">Dashboard Bot</h1>
+            <p class="eyebrow" id="page-eyebrow">PEMANTAUAN</p>
+            <h1 id="page-title">Status Tera Music</h1>
           </div>
           <div class="topbar-actions">
             <div class="api-pill" id="api-pill">
@@ -86,7 +65,6 @@
       </div>
     </div>
 
-    <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="/assets/app.js"></script>
   </body>
 </html>

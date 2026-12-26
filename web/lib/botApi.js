@@ -16,7 +16,7 @@ function validateBaseUrl(base) {
   }
 }
 
-export async function callBotApi(path, options = {}) {
+export async function callBotApi() {
   const { base, key } = getBotApiEnv();
 
   if (!base) {
@@ -44,24 +44,11 @@ export async function callBotApi(path, options = {}) {
     return { ok: false, status: 500, data: { ok: false, error: baseError } };
   }
 
-  const { method = 'GET', body } = options;
-  const headers = {
-    Authorization: `Bearer ${key}`,
-    Accept: 'application/json',
-  };
-  const fetchOptions = {
-    method,
-    headers,
-    cache: 'no-store',
-    signal: AbortSignal.timeout(10000),
-  };
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    fetchOptions.body = JSON.stringify(body);
-  }
-
   try {
-    const res = await fetch(`${base}${path}`, fetchOptions);
+    const res = await fetch(`${base}/api/status`, {
+      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(8000),
+    });
     const text = await res.text();
     let data = null;
     try {
@@ -73,24 +60,8 @@ export async function callBotApi(path, options = {}) {
       };
     }
     return { ok: res.ok, status: res.status, data };
-  } catch (err) {
-    const timeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-    const causeCode = err?.cause?.code || err?.cause?.message;
-    const detail = causeCode && !String(err.message).includes(causeCode)
-      ? `${err.message} (${causeCode})`
-      : err.message;
-    return {
-      ok: false,
-      status: 504,
-      data: {
-        ok: false,
-        error: timeout
-          ? 'Bot API timeout (10 detik). Pastikan server bot hidup dan port allocation terbuka.'
-          : `Tidak bisa terhubung ke bot API: ${detail}`,
-        hint:
-          'Cek BOT_API_URL, DASHBOARD_API_KEY di bot, DASHBOARD_PORT di Pterodactyl, dan pastikan protocol http/https sesuai.',
-      },
-    };
+  } catch {
+    return { status: 504, data: { ok: false, error: 'Server bot tidak merespons.' } };
   }
 }
 

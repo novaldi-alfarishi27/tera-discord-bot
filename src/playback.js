@@ -1,4 +1,5 @@
 import { config } from './config.js';
+import { searchAudio } from './lavalink.js';
 import { trackKey } from './ui/format.js';
 
 const HISTORY_LIMIT = 100;
@@ -93,9 +94,7 @@ async function searchRelated(client, player) {
 
   for (const query of buildQueries(last)) {
     try {
-      const result = await client.kazagumo.search(query, {
-        requester: client.user ?? last.requester,
-      });
+      const result = await searchAudio(client, player, query, client.user ?? last.requester);
       if (!result?.tracks?.length) continue;
 
       const fresh = result.tracks.filter((track) => {

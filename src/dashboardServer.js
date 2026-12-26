@@ -1,16 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import { config } from './config.js';
-import {
-  getEditableConfig,
-  resetRuntimeConfig,
-  runtimeConfigLocation,
-  saveRuntimeConfig,
-} from './runtimeConfig.js';
-import { applyPresence } from './events/ready.js';
-
-const MAX_BODY_BYTES = 64 * 1024;
+import { connected } from './lavalink.js';
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -40,39 +31,6 @@ function isAuthorized(req, apiKey) {
   return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    let tooLarge = false;
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        // Tetap konsumsi body sampai habis supaya koneksi tidak diputus sebelum
-        // balasan 413 terkirim ke client.
-        tooLarge = true;
-        chunks.length = 0;
-        return;
-      }
-      if (!tooLarge) chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (tooLarge) {
-        reject(Object.assign(new Error('Body request terlalu besar.'), { statusCode: 413 }));
-        return;
-      }
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(Object.assign(new Error('Body request bukan JSON valid.'), { statusCode: 400 }));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
 function buildStatus(clients, registry) {
   const bots = clients.map((client, index) => {
     const user = client.user;
@@ -81,6 +39,7 @@ function buildStatus(clients, registry) {
     const playerList = players ? [...players.values()] : [];
     const ping = client.ws?.ping;
     const nowPlaying = playerList
+      .filter(player => !player.paused)
       .map((player) => player.queue?.current?.title)
       .filter(Boolean);
 
@@ -108,18 +67,12 @@ function buildStatus(clients, registry) {
     for (const id of client.guilds?.cache?.keys?.() ?? []) guildIds.add(id);
   }
 
-  const nodes = [];
-  const seenNodes = new Set();
-  for (const client of clients) {
-    const nodeMap = client.kazagumo?.shoukaku?.nodes;
-    if (!nodeMap || typeof nodeMap[Symbol.iterator] !== 'function') continue;
-    for (const [name, node] of nodeMap) {
-      if (seenNodes.has(name)) continue;
-      seenNodes.add(name);
-      // Shoukaku Constants.State.CONNECTED === 1
-      nodes.push({ name, connected: node?.state === 1 });
-    }
-  }
+  const nodes = config.nodes.map(({ name }) => {
+    const connections = clients.map(c => connected(c.kazagumo.shoukaku.nodes.get(name)));
+    const sessions = clients.reduce((sum, c) => sum + [...c.kazagumo.players.values()]
+      .filter(p => p.shoukaku?.node?.name === name).length, 0);
+    return { name, connections, connected: connections.some(Boolean), sessions };
+  });
 
   return {
     ok: true,
@@ -136,19 +89,17 @@ function buildStatus(clients, registry) {
       playing: bots.reduce((sum, bot) => sum + bot.playing, 0),
     },
     lavalink: {
+      mode: config.balanced ? 'balanced' : 'priority',
       nodes,
       connected: nodes.filter((node) => node.connected).length,
     },
     meta: {
       uptimeSeconds: Math.floor(process.uptime()),
-      node: process.version,
-      persisted: fs.existsSync(runtimeConfigLocation()),
-      configVersion: 1,
     },
   };
 }
 
-export function startDashboardServer({ clients, registry } = {}) {
+export function startDashboardServer({ clients, registry, listenPort } = {}) {
   const apiKey = (process.env.DASHBOARD_API_KEY || '').trim();
   if (!apiKey) {
     console.log('[dashboard] DASHBOARD_API_KEY belum diisi; API dashboard tidak aktif.');
@@ -165,8 +116,7 @@ export function startDashboardServer({ clients, registry } = {}) {
   const host = process.env.DASHBOARD_HOST || '0.0.0.0';
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    const pathname = req.url.split('?')[0].replace(/\/+$/, '') || '/';
 
     if (req.method === 'GET' && pathname === '/') {
       return sendText(res, 200, 'Tera Bot Dashboard API');
@@ -189,45 +139,8 @@ export function startDashboardServer({ clients, registry } = {}) {
         return sendJson(res, 200, buildStatus(clients ?? [], registry));
       }
 
-      if (pathname === '/api/config' && req.method === 'GET') {
-        return sendJson(res, 200, {
-          ok: true,
-          config: getEditableConfig(),
-          meta: {
-            persisted: fs.existsSync(runtimeConfigLocation()),
-          },
-        });
-      }
-
-      if (pathname === '/api/config' && (req.method === 'PUT' || req.method === 'POST')) {
-        const body = await readJsonBody(req);
-        const result = saveRuntimeConfig(body);
-        if (!result.ok) {
-          return sendJson(res, 400, { ok: false, errors: result.errors });
-        }
-        for (const client of clients ?? []) applyPresence(client);
-        return sendJson(res, 200, {
-          ok: true,
-          config: result.config,
-          meta: { persisted: fs.existsSync(runtimeConfigLocation()) },
-        });
-      }
-
-      if (pathname === '/api/config' && req.method === 'DELETE') {
-        const result = resetRuntimeConfig();
-        if (!result.ok) {
-          return sendJson(res, 500, { ok: false, errors: result.errors });
-        }
-        for (const client of clients ?? []) applyPresence(client);
-        return sendJson(res, 200, {
-          ok: true,
-          config: result.config,
-          meta: { persisted: fs.existsSync(runtimeConfigLocation()) },
-        });
-      }
-
-      if (pathname === '/api/status' || pathname === '/api/config') {
-        res.setHeader('Allow', pathname === '/api/status' ? 'GET' : 'GET, PUT, POST, DELETE');
+      if (pathname === '/api/status') {
+        res.setHeader('Allow', 'GET');
         return sendJson(res, 405, { ok: false, error: 'Method tidak didukung.' });
       }
 
@@ -245,8 +158,8 @@ export function startDashboardServer({ clients, registry } = {}) {
     console.error(`[dashboard] Server API gagal: ${err.message}`);
   });
 
-  server.listen(port, host, () => {
-    console.log(`[dashboard] API aktif di http://${host}:${port} (Bearer auth aktif)`);
+  server.listen(listenPort ?? port, host, () => {
+    console.log(`[dashboard] API aktif di http://${host}:${server.address().port} (Bearer auth aktif)`);
   });
 
   return server;

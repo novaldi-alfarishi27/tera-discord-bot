@@ -60,6 +60,10 @@ export async function ensurePlayer(message, client) {
     client.kazagumo.players.delete(guildId);
     player = null;
   }
+  if (!client.kazagumo.shoukaku.getIdealNode() || (player && player.shoukaku.node.state !== 1)) {
+    await message.reply('Koneksi audio sedang dipulihkan. Coba lagi sebentar.');
+    return null;
+  }
   if (!player) {
     player = await client.kazagumo.createPlayer({
       guildId,

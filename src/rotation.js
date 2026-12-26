@@ -76,6 +76,8 @@ export function routeCommand(
     if (!voiceId) return { client: fallback, reason: 'no-voice' };
 
     const free = inGuild.filter((c) => !activePlayer(c, guildId));
+    const online = free.filter(c => c.kazagumo?.shoukaku?.getIdealNode?.());
+    if (online.length) return { client: leastLoaded(online), reason: 'free' };
     if (free.length) return { client: leastLoaded(free), reason: 'free' };
 
     return { client: fallback, reason: 'all-busy' };

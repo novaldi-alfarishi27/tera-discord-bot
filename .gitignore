@@ -3,3 +3,5 @@ node_modules/
 *.log
 data/
 backupcode_coding-high/
+.vercel
+.env*
